@@ -6,8 +6,8 @@ changes, removed code, and build/documentation changes, not just the most recent
 work.
 
 - Upstream baseline: `0e39d9a` (`feat(settings): separate CLI and desktop config storage`)
-- Fork HEAD at the time of writing: `80991b8`
-- Fork commits ahead of upstream: 14
+- Fork HEAD at the time of writing: `0875e94`
+- Fork commits ahead of upstream: 15
 
 | Commit | Summary |
 |---|---|
@@ -22,7 +22,7 @@ work.
 | `0bc9c45` | Desktop: denoise selection and A/B test card |
 | `bc5bb2d` | Desktop: continuous denoise strength and reworked microphone test |
 | `35b5c30` | Audio: never lose audio or text on long recordings |
-| `80991b8` | Desktop: recover text from chunks that failed cleanup |
+| `0875e94` | Desktop: recover text from chunks that failed cleanup |
 
 ---
 
