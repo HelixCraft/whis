@@ -48,6 +48,10 @@ fn load_settings_from_store(app: &tauri::AppHandle) -> Settings {
 }
 
 pub fn run(start_in_tray: bool) {
+    if std::env::var_os("WHIS_VERBOSE").is_some() {
+        whis_core::set_verbose(true);
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             if !args.contains(&"--start-in-tray".to_string()) {

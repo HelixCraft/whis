@@ -5,17 +5,24 @@ mod processor;
 mod stream;
 
 pub use config::RecorderConfig;
-pub use stream::{get_stream_error_count, reset_stream_error_count};
 
 use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{Device, SampleFormat, StreamConfig};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(target_os = "linux")]
+use std::thread::JoinHandle;
+#[cfg(target_os = "linux")]
+use std::time::{Duration, Instant};
 
 use super::devices;
 use super::vad::{VadConfig, VadProcessor};
 use crate::resample::{FrameResampler, WHISPER_SAMPLE_RATE};
 
 use processor::SampleProcessor;
+use stream::{StreamHealth, build_stream_for_format};
 
 /// Sender type for streaming audio samples during recording.
 ///
@@ -24,6 +31,33 @@ use processor::SampleProcessor;
 /// audio whenever the consumer falls behind (denoising, transcription, a busy
 /// runtime), which truncates both the transcript and the chunk tail.
 pub type AudioStreamSender = tokio::sync::mpsc::UnboundedSender<Vec<f32>>;
+
+/// A capture stream plus the supervisor that keeps it alive.
+///
+/// cpal can get stuck on `POLLERR` (common with the PipeWire ALSA plugin and
+/// USB microphones): the error callback fires forever, no more audio is read,
+/// and the stream itself is never dropped. Recording would silently continue
+/// with only the audio captured before the error. The supervisor watches the
+/// callback counter and opens a fresh stream when it stops advancing.
+#[cfg(target_os = "linux")]
+struct CaptureSupervisor {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+/// Everything needed to reopen the capture stream after it dies.
+#[cfg(target_os = "linux")]
+struct CaptureSpec {
+    requested_device: Option<String>,
+    actual_device: String,
+    config: StreamConfig,
+    sample_format: SampleFormat,
+    processor: Arc<Mutex<SampleProcessor>>,
+    samples: Arc<Mutex<Vec<f32>>>,
+    stream_tx: Option<Arc<AudioStreamSender>>,
+    slot: Arc<Mutex<Option<cpal::Stream>>>,
+    health: Arc<StreamHealth>,
+}
 
 /// Audio recorder with real-time resampling to 16kHz mono.
 ///
@@ -36,7 +70,8 @@ pub struct AudioRecorder {
     sample_rate: u32,
     /// Output channels (always 1/mono after resampling)
     channels: u16,
-    stream: Option<cpal::Stream>,
+    /// The stream lives in a shared slot so the supervisor can replace it.
+    stream: Option<Arc<Mutex<Option<cpal::Stream>>>>,
     /// Real-time resampler (converts device rate to 16kHz mono)
     /// Created when recording starts (needs device sample rate)
     resampler: Option<Arc<Mutex<FrameResampler>>>,
@@ -48,6 +83,8 @@ pub struct AudioRecorder {
     vad_config: VadConfig,
     /// Optional sender for streaming samples during recording
     stream_tx: Option<Arc<AudioStreamSender>>,
+    #[cfg(target_os = "linux")]
+    supervisor: Option<CaptureSupervisor>,
 }
 
 // SAFETY: AudioRecorder is always used behind a Mutex in AppState, ensuring
@@ -76,6 +113,8 @@ impl AudioRecorder {
             vad: None,
             vad_config: VadConfig::default(),
             stream_tx: None,
+            #[cfg(target_os = "linux")]
+            supervisor: None,
         })
     }
 
@@ -98,38 +137,11 @@ impl AudioRecorder {
     /// # Parameters
     /// - `device_name`: Name of the device to use (None = system default)
     pub fn start_recording_with_device(&mut self, device_name: Option<&str>) -> Result<()> {
-        // Reset stream error counter for new recording session
-        reset_stream_error_count();
+        // A previous supervisor must never keep the new recording's microphone.
+        self.shutdown_capture();
 
         devices::init_platform();
-        let host = cpal::default_host();
-
-        let device = if let Some(name) = device_name {
-            // Try exact match first
-            let exact_match = host.input_devices()?.find(|d| {
-                d.description()
-                    .map(|n| n.to_string() == name)
-                    .unwrap_or(false)
-            });
-
-            if let Some(device) = exact_match {
-                device
-            } else {
-                // Fallback: fuzzy match using word containment
-                // This handles PulseAudio technical names vs CPAL human-readable names
-                host.input_devices()?
-                    .find(|d| {
-                        d.description()
-                            .map(|desc| devices::fuzzy_device_match(name, &desc.to_string()))
-                            .unwrap_or(false)
-                    })
-                    .with_context(|| format!("Audio device '{}' not found", name))?
-            }
-        } else {
-            // Use default device
-            host.default_input_device()
-                .context("No input device available")?
-        };
+        let device = open_input_device(device_name)?;
 
         let actual_device_name = device
             .description()
@@ -148,6 +160,7 @@ impl AudioRecorder {
         let device_channels = config.channels();
 
         let device_sample_rate = config.sample_rate();
+        let sample_format = config.sample_format();
 
         crate::verbose!(
             "Audio device: {} Hz, {} channel(s) -> resampling to {} Hz mono",
@@ -164,39 +177,72 @@ impl AudioRecorder {
 
         // Create sample processor
         let processor = self.create_processor(resampler.clone())?;
-        self.processor = Some(Arc::new(Mutex::new(processor)));
+        let processor = Arc::new(Mutex::new(processor));
+        self.processor = Some(processor.clone());
 
         // Output is always 16kHz mono after resampling
         self.sample_rate = WHISPER_SAMPLE_RATE;
         self.channels = 1;
 
-        let stream_config = cpal::StreamConfig {
+        let mut stream_config = cpal::StreamConfig {
             channels: device_channels,
             sample_rate: config.sample_rate(),
             buffer_size: cpal::BufferSize::Default,
         };
+        stream_config.buffer_size = pick_buffer_size(&device, &stream_config);
+        if let cpal::BufferSize::Fixed(frames) = stream_config.buffer_size {
+            crate::verbose!("Capture buffer: {frames} frames");
+        }
 
         let samples = self.samples.clone();
         samples.lock().unwrap().clear();
 
-        // Build stream using unified builder (no duplication!)
-        let stream = match config.sample_format() {
-            cpal::SampleFormat::F32 => {
-                self.build_stream_typed::<f32>(&device, &stream_config, samples)?
-            }
-            cpal::SampleFormat::I16 => {
-                self.build_stream_typed::<i16>(&device, &stream_config, samples)?
-            }
-            cpal::SampleFormat::U16 => {
-                self.build_stream_typed::<u16>(&device, &stream_config, samples)?
-            }
-            _ => anyhow::bail!("Unsupported sample format"),
+        let health = StreamHealth::new();
+        let build = |cfg: &cpal::StreamConfig| {
+            build_stream_for_format(
+                &device,
+                cfg,
+                sample_format,
+                samples.clone(),
+                processor.lock().unwrap().clone(),
+                self.stream_tx.clone(),
+                health.clone(),
+            )
         };
-
+        let stream = match build(&stream_config) {
+            Ok(stream) => stream,
+            Err(err) if matches!(stream_config.buffer_size, cpal::BufferSize::Fixed(_)) => {
+                crate::warn!("Fixed capture buffer rejected ({err}), using device default");
+                stream_config.buffer_size = cpal::BufferSize::Default;
+                build(&stream_config)?
+            }
+            Err(err) => return Err(err),
+        };
         stream.play()?;
 
         // Store stream to keep it alive; dropping it will release the microphone
-        self.stream = Some(stream);
+        let slot = Arc::new(Mutex::new(Some(stream)));
+        self.stream = Some(slot.clone());
+
+        #[cfg(target_os = "linux")]
+        {
+            let stop = Arc::new(AtomicBool::new(false));
+            let spec = CaptureSpec {
+                requested_device: device_name.map(str::to_string),
+                actual_device: actual_device_name,
+                config: stream_config,
+                sample_format,
+                processor,
+                samples,
+                stream_tx: self.stream_tx.clone(),
+                slot,
+                health,
+            };
+            self.supervisor = Some(CaptureSupervisor {
+                handle: spawn_supervisor(spec, stop.clone()),
+                stop,
+            });
+        }
 
         Ok(())
     }
@@ -217,23 +263,6 @@ impl AudioRecorder {
             self.vad = None;
             Ok(SampleProcessor::new(resampler))
         }
-    }
-
-    /// Build a typed audio stream (unified implementation, no duplication).
-    fn build_stream_typed<T>(
-        &self,
-        device: &cpal::Device,
-        config: &cpal::StreamConfig,
-        samples: Arc<Mutex<Vec<f32>>>,
-    ) -> Result<cpal::Stream>
-    where
-        T: cpal::Sample + cpal::SizedSample,
-        f32: cpal::FromSample<T>,
-    {
-        // Get the processor - clone it since it's shared with self
-        let processor = self.processor.as_ref().unwrap().lock().unwrap().clone();
-
-        stream::build_stream::<T>(device, config, samples, processor, self.stream_tx.clone())
     }
 
     /// Start recording and stream samples to a channel for real-time processing.
@@ -266,8 +295,8 @@ impl AudioRecorder {
     /// Stop recording and return the recording data.
     /// The stream is dropped here, making the returned RecordingData Send-safe.
     pub fn stop_recording(&mut self) -> Result<RecordingData> {
-        // Drop the stream first to release the microphone
-        self.stream = None;
+        // Stop the supervisor first: it must not reopen the stream while stopping.
+        self.shutdown_capture();
 
         // Drop the streaming sender to signal end of audio to receivers
         self.stream_tx = None;
@@ -306,22 +335,186 @@ impl AudioRecorder {
             self.sample_rate
         );
 
-        // Log stream error summary if there were any
-        let error_count = get_stream_error_count();
-        if error_count > 0 {
-            crate::verbose!(
-                "Recording completed with {} non-fatal audio stream errors",
-                error_count
-            );
+        Ok(RecordingData { samples })
+    }
+
+    /// Drop the capture stream and stop the supervisor.
+    fn shutdown_capture(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(supervisor) = self.supervisor.take() {
+            supervisor.stop.store(true, Ordering::Relaxed);
+            if let Some(handle) = supervisor.handle {
+                let _ = handle.join();
+            }
         }
 
-        Ok(RecordingData { samples })
+        if let Some(slot) = self.stream.take() {
+            let stream = slot.lock().unwrap().take();
+            drop(stream);
+        }
+    }
+}
+
+impl Drop for AudioRecorder {
+    fn drop(&mut self) {
+        self.shutdown_capture();
     }
 }
 
 impl Default for AudioRecorder {
     fn default() -> Self {
         Self::new().expect("Failed to create AudioRecorder")
+    }
+}
+
+/// Open an input device by name, falling back to fuzzy matching and the default.
+fn open_input_device(device_name: Option<&str>) -> Result<cpal::Device> {
+    let host = cpal::default_host();
+
+    let Some(name) = device_name else {
+        return host
+            .default_input_device()
+            .context("No input device available");
+    };
+
+    // Try exact match first
+    if let Some(device) = host.input_devices()?.find(|d| {
+        d.description()
+            .map(|n| n.to_string() == name)
+            .unwrap_or(false)
+    }) {
+        return Ok(device);
+    }
+
+    // Fallback: fuzzy match using word containment. This handles PulseAudio
+    // technical names vs CPAL human-readable names.
+    host.input_devices()?
+        .find(|d| {
+            d.description()
+                .map(|desc| devices::fuzzy_device_match(name, &desc.to_string()))
+                .unwrap_or(false)
+        })
+        .with_context(|| format!("Audio device '{name}' not found"))
+}
+
+/// Pick a capture buffer large enough that a briefly busy system does not
+/// overrun the device.
+///
+/// cpal's default buffer is short. A CPU spike - for example while a chunk is
+/// being denoised and transcribed - can delay the capture thread long enough
+/// to overrun ALSA, and cpal then gets stuck on `POLLERR` and silently stops
+/// delivering audio. A quarter second of buffer absorbs such spikes.
+fn pick_buffer_size(device: &Device, config: &StreamConfig) -> cpal::BufferSize {
+    const TARGET_MS: u32 = 250;
+    let target = (config.sample_rate / (1000 / TARGET_MS)).max(1024);
+
+    let Ok(ranges) = device.supported_input_configs() else {
+        return cpal::BufferSize::Default;
+    };
+    for range in ranges {
+        if range.channels() != config.channels
+            || config.sample_rate < range.min_sample_rate()
+            || config.sample_rate > range.max_sample_rate()
+        {
+            continue;
+        }
+        if let cpal::SupportedBufferSize::Range { min, max } = range.buffer_size() {
+            return cpal::BufferSize::Fixed(target.clamp(*min, *max));
+        }
+    }
+
+    cpal::BufferSize::Default
+}
+
+/// Watch the capture stream and reopen it when it stops delivering audio.
+///
+/// The returned thread owns the stream slot for the lifetime of the recording
+/// and is stopped by [`AudioRecorder::shutdown_capture`].
+fn spawn_supervisor(spec: CaptureSpec, stop: Arc<AtomicBool>) -> Option<JoinHandle<()>> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (spec, stop);
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        Some(std::thread::spawn(move || supervise(spec, stop)))
+    }
+}
+
+/// Reopen the input stream with the settings of the recording.
+#[cfg(target_os = "linux")]
+fn reopen_capture(spec: &CaptureSpec) -> Result<()> {
+    devices::init_platform();
+    let device = open_input_device(Some(&spec.actual_device))
+        .or_else(|_| open_input_device(spec.requested_device.as_deref()))
+        .or_else(|_| open_input_device(None))?;
+
+    let processor = spec.processor.lock().unwrap().clone();
+    let stream = build_stream_for_format(
+        &device,
+        &spec.config,
+        spec.sample_format,
+        spec.samples.clone(),
+        processor,
+        spec.stream_tx.clone(),
+        spec.health.clone(),
+    )?;
+    stream.play()?;
+    *spec.slot.lock().unwrap() = Some(stream);
+
+    Ok(())
+}
+
+/// Detect a stream that stopped delivering audio and replace it.
+///
+/// The callback counter is the signal, not the number of stored samples, so
+/// silence and VAD filtering are never mistaken for a dead stream.
+#[cfg(target_os = "linux")]
+fn supervise(spec: CaptureSpec, stop: Arc<AtomicBool>) {
+    const CHECK_INTERVAL: Duration = Duration::from_millis(100);
+    const STALL_AFTER: Duration = Duration::from_millis(800);
+
+    let mut last_blocks = spec.health.blocks();
+    let mut last_progress = Instant::now();
+    let mut last_reopen_log = Instant::now() - Duration::from_secs(60);
+
+    while !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(CHECK_INTERVAL);
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+
+        let blocks = spec.health.blocks();
+        if blocks != last_blocks {
+            last_blocks = blocks;
+            last_progress = Instant::now();
+            continue;
+        }
+
+        if last_progress.elapsed() < STALL_AFTER {
+            continue;
+        }
+
+        // Dropping the old stream stops its worker thread so it no longer
+        // spins on the error callback.
+        drop(spec.slot.lock().unwrap().take());
+
+        match reopen_capture(&spec) {
+            Ok(()) => {
+                crate::warn!("Microphone stopped delivering audio, input stream reopened");
+                last_blocks = spec.health.blocks();
+                last_progress = Instant::now();
+            }
+            Err(e) => {
+                last_progress = Instant::now();
+                if last_reopen_log.elapsed() >= Duration::from_secs(10) {
+                    crate::warn!("Could not reopen the microphone: {e}");
+                    last_reopen_log = Instant::now();
+                }
+            }
+        }
     }
 }
 
