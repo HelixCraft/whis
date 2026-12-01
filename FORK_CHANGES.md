@@ -6,8 +6,8 @@ changes, removed code, and build/documentation changes, not just the most recent
 work.
 
 - Upstream baseline: `0e39d9a` (`feat(settings): separate CLI and desktop config storage`)
-- Fork HEAD at the time of writing: `0875e94`
-- Fork commits ahead of upstream: 15
+- Fork HEAD at the time of writing: `2713190`
+- Fork commits ahead of upstream: 16
 
 | Commit | Summary |
 |---|---|
@@ -23,6 +23,7 @@ work.
 | `bc5bb2d` | Desktop: continuous denoise strength and reworked microphone test |
 | `35b5c30` | Audio: never lose audio or text on long recordings |
 | `0875e94` | Desktop: recover text from chunks that failed cleanup |
+| `2713190` | Audio: keep capture alive by enlarging the buffer and restarting a stalled stream |
 
 ---
 
@@ -558,6 +559,35 @@ that no audio and no text can be lost:
   transcription starts, so it always contains the whole recording instead of a
   single interval.
 
+### Capture stalls (root cause)
+
+Long real-microphone recordings lost audio even with everything above in place:
+a 130 s recording captured 114 s, a 116 s recording captured 90.2 s. The
+verbose log showed the reason: the capture callback stopped advancing at the
+first chunk boundary while cpal's ALSA backend called the error callback
+millions of times per second (`alsa::poll()` returned `POLLERR`). The stream
+was never dropped and the recording session kept running, so the UI reported a
+recording while no more audio arrived.
+
+The trigger is the ALSA capture buffer: cpal's default buffer is short, and a
+brief CPU spike (denoising and transcribing a chunk) delays the capture thread
+long enough to overrun the device. After an overrun the stream stays stuck.
+
+- `AudioRecorder` now asks for a 250 ms capture buffer
+  (`pick_buffer_size`), clamped to the device's supported range, and falls back
+  to the default buffer if the device rejects it.
+- As a safety net, a Linux supervisor watches the callback block counter and
+  reopens the input stream if no buffer arrives for 800 ms. It replaces the
+  dead stream instead of spinning on its error callback.
+- Stream errors are logged at most once every ten seconds, so a broken backend
+  cannot flood the log.
+
+Verified with a real microphone: 130 s captured 129.7 s, 240 s captured
+239.8 s across two chunk boundaries, with no stream errors and no recovery.
+
+The desktop build also accepts `WHIS_VERBOSE=1` to enable the verbose log that
+made this diagnosis possible (`crates/whis-desktop/src/lib.rs`).
+
 The desktop entry (`~/.local/share/applications/Whis.desktop`) runs
 `whis-desktop` from `PATH`, which is the package-installed binary in
 `/usr/bin`, not the AppImage. After building a new version, the `.deb` has to be
@@ -575,6 +605,7 @@ new code.
 | History | `crates/whis-core/src/history/{mod,store,types}.rs` |
 | Last recording | `crates/whis-core/src/audio/last_recording.rs` |
 | Audio cleanup | `crates/whis-core/src/audio/enhance.rs` |
+| Audio capture | `crates/whis-core/src/audio/recorder/{mod,stream}.rs` |
 | Batch transcription | `crates/whis-core/src/transcription/audio_input.rs` |
 | Progressive preview | `crates/whis-core/src/transcription/transcribe.rs` |
 | Desktop commands | `crates/whis-desktop/src/commands/{history,last_audio,audio,models/local}.rs` |
