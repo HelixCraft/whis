@@ -6,8 +6,8 @@ changes, removed code, and build/documentation changes, not just the most recent
 work.
 
 - Upstream baseline: `0e39d9a` (`feat(settings): separate CLI and desktop config storage`)
-- Fork HEAD at the time of writing: `0bc9c45`
-- Fork commits ahead of upstream: 8
+- Fork HEAD at the time of writing: `80991b8`
+- Fork commits ahead of upstream: 14
 
 | Commit | Summary |
 |---|---|
@@ -20,6 +20,9 @@ work.
 | `a12f708` | Release workflow adapted for the CPU-only fork |
 | `038affe` | Core: five selectable denoise algorithms |
 | `0bc9c45` | Desktop: denoise selection and A/B test card |
+| `bc5bb2d` | Desktop: continuous denoise strength and reworked microphone test |
+| `35b5c30` | Audio: never lose audio or text on long recordings |
+| `80991b8` | Desktop: recover text from chunks that failed cleanup |
 
 ---
 
@@ -540,12 +543,26 @@ that no audio and no text can be lost:
 - A failing chunk no longer aborts the whole recording. The progressive
   transcription functions log the error, keep transcribing the remaining
   chunks, and only fail when every chunk failed.
+- A panicking cleanup task (`enhance_chunk_stream`) is logged and skipped
+  instead of ending the chunk stream, so one bad chunk cannot discard the
+  chunks after it.
+- An otherwise successful transcript is only accepted when the processed
+  chunks actually cover the recording (`covers_recording`). The recorded
+  duration is compared with the duration that made it through the chunk
+  pipeline; if a chunk was dropped, the complete stored recording is
+  transcribed instead.
 - If the progressive result is missing or empty, the desktop pipeline
   transcribes the complete stored recording once more
   (`do_progressive_transcription` -> `retranscribe_full`).
 - `last_audio.wav` is written from the recorder's own buffer before
   transcription starts, so it always contains the whole recording instead of a
   single interval.
+
+The desktop entry (`~/.local/share/applications/Whis.desktop`) runs
+`whis-desktop` from `PATH`, which is the package-installed binary in
+`/usr/bin`, not the AppImage. After building a new version, the `.deb` has to be
+installed again (or the AppImage started directly) before the launcher uses the
+new code.
 
 ---
 

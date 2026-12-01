@@ -791,7 +791,12 @@ pub fn enhance_chunk_stream(
                     .await
                 {
                     Ok(enhanced) => enhanced,
-                    Err(_) => break,
+                    Err(e) => {
+                        // Never abort the stream because one chunk failed: the
+                        // chunks after it still have to reach the transcript.
+                        crate::warn!("Audio cleanup failed for one chunk, skipping it: {e}");
+                        continue;
+                    }
                 };
             quality_handle.lock().unwrap().add(&enhanced.stats);
             if enhanced.stats.gated {

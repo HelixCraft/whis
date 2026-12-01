@@ -419,13 +419,27 @@ pub(crate) fn publish_audio_quality(
 ///
 /// When the recording looks noisy and denoising is off, the UI also gets a
 /// one-time recommendation. The raw audio is never changed by this.
-fn report_audio_quality(app: &AppHandle, state: &AppState) {
+///
+/// Returns how much audio actually made it through the chunk pipeline. The
+/// caller compares it with the recorded duration to detect chunks that were
+/// dropped and recover their text from the stored recording.
+fn report_audio_quality(app: &AppHandle, state: &AppState) -> Option<f32> {
     let quality = state.active_quality.lock().unwrap().take();
-    let Some(quality) = quality else {
-        return;
-    };
+    let quality = quality?;
     let quality = quality.lock().unwrap().clone();
+    let processed_secs = quality.duration_secs;
     publish_audio_quality(app, state, quality);
+    Some(processed_secs)
+}
+
+/// Tolerance for the coverage check. Chunk overlap makes the processed audio
+/// slightly longer than the recording, so only a chunk that never arrived can
+/// push the processed duration far below the recorded one.
+const COVERAGE_TOLERANCE_SECS: f32 = 5.0;
+
+/// Whether the processed chunks represent (almost) the whole recording.
+fn covers_recording(recorded_secs: f32, processed_secs: Option<f32>) -> bool {
+    processed_secs.is_some_and(|processed| processed + COVERAGE_TOLERANCE_SECS >= recorded_secs)
 }
 
 /// Transcription logic - receives the result from the background task.
@@ -454,10 +468,25 @@ async fn do_progressive_transcription(
 
     // Report quality even when transcription failed: the audio was measured
     // and the user can still act on a noisy-recording recommendation.
-    report_audio_quality(app, state);
+    let processed_secs = report_audio_quality(app, state);
 
     let raw_text = match transcription {
-        Ok(text) if !text.trim().is_empty() => text,
+        Ok(text) if !text.trim().is_empty() => {
+            // A chunk that failed inside the cleanup pipeline would silently
+            // remove its text from an otherwise successful transcript. The
+            // stored recording is complete, so transcribe it whole when the
+            // processed chunks do not cover the recording.
+            if covers_recording(duration_secs, processed_secs) {
+                text
+            } else {
+                warn!(
+                    "Processed only {:.1}s of {:.1}s of audio, retrying the full recording",
+                    processed_secs.unwrap_or(0.0),
+                    duration_secs
+                );
+                retranscribe_full(app, state, samples).await?
+            }
+        }
         Ok(_) => {
             warn!("Progressive transcription returned no text, retrying the full recording");
             retranscribe_full(app, state, samples).await?
@@ -578,5 +607,23 @@ fn schedule_idle_model_unload(app: &AppHandle, state: &AppState) {
     {
         let _ = (keep_loaded, unload_minutes, provider);
         let _ = app;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coverage_accepts_overlap_and_rejects_missing_chunks() {
+        // Two chunks plus overlap are slightly longer than the recording.
+        assert!(covers_recording(105.0, Some(107.0)));
+        // A recording shorter than one chunk is fully covered by that chunk.
+        assert!(covers_recording(42.0, Some(42.1)));
+        // One 90 s chunk never arrived.
+        assert!(!covers_recording(180.0, Some(92.0)));
+        // No chunk at all reached the pipeline.
+        assert!(!covers_recording(30.0, Some(0.0)));
+        assert!(!covers_recording(30.0, None));
     }
 }
